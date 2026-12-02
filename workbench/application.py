@@ -9,6 +9,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from cuts.books import CutBookConflict, load_cut_book, sign_cut_book
+from cuts.events import CutConflict, record_cut_event
+from cuts.orders import init_cut_schema, open_cut_order
 from intake.receipts import init_intake_schema, load_receipt, submit_photo
 from layout.catalog import init_layout_schema
 from layout.issue import issue_sheet
@@ -18,13 +21,18 @@ from samplebook.read import read_book
 from samplebook.seal import seal_book
 from samplebook.snapshots import FrozenBook, init_book_schema
 from workbench.confirmation_form import parse_confirmation_form
+from workbench.cut_form import parse_cut_form
+from workbench.cut_page import parse_event_form, view_cut
+from workbench.cutbook_page import render_cutbook
 from workbench.intake_form import parse_intake_form
 from workbench.receipt_page import render_receipt, view_receipt
 from workbench.sheet_page import view_sheet
 
 
 MAX_BODY_BYTES = 12 * 1024 * 1024
-RESOURCE = re.compile(r'/(sheets|receipts|books)/([1-9][0-9]{0,18})(?:/([a-z]+))?')
+RESOURCE = re.compile(
+    r'/(sheets|receipts|books|cuts|cutbooks)/([1-9][0-9]{0,18})(?:/([a-z]+))?'
+)
 STYLE = '''
 body {font: 1rem/1.55 system-ui, sans-serif; color: #271f1a; background: #f7f2e7; margin: 0}
 main, nav {max-width: 58rem; margin: auto; padding: 1rem}
@@ -49,6 +57,7 @@ def init_workspace(database: str | Path) -> None:
         init_intake_schema(db)
         init_placement_schema(db)
         init_book_schema(db)
+        init_cut_schema(db)
 
 
 def _issue_page() -> str:
@@ -108,8 +117,19 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._error(404, str(error.args[0]))
         except RequestTooLarge as error:
             self._error(413, str(error))
+        except (CutConflict, CutBookConflict) as error:
+            self._cut_conflict(path, str(error))
         except ValueError as error:
             self._error(422, str(error))
+
+    def _cut_conflict(self, path: str, message: str) -> None:
+        match = RESOURCE.fullmatch(urlsplit(path).path)
+        if match is not None and match.group(1) == 'cuts':
+            cut_id = int(match.group(2))
+            with closing(connect_workspace(self.database)) as db:
+                self._page(409, '取片单', view_cut(db, cut_id, conflict=message))
+            return
+        self._error(409, message)
 
     def _resource(self, path: str) -> tuple[str, int, str | None]:
         match = RESOURCE.fullmatch(path)
@@ -136,6 +156,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._respond(200, 'application/octet-stream', receipt.photo.content, attachment=True)
             case 'books', None:
                 self._page(200, '成样册', _book_page(read_book(db, object_id)))
+            case 'cuts', None:
+                self._page(200, '取片单', view_cut(db, object_id))
+            case 'cutbooks', None:
+                self._page(200, '取片专册', render_cutbook(load_cut_book(db, object_id), db))
             case _:
                 raise KeyError('找不到工作台页面')
 
@@ -152,7 +176,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 )
                 receipt, view = submit_photo(db, object_id, filename, content, observations)
                 self._page(
-                    201, '照片已收件', render_receipt(receipt, view),
+                    201, '照片已收件', render_receipt(receipt, view, db=db),
                     location=f'/receipts/{receipt.receipt_id}',
                 )
             case 'receipts', 'confirm':
@@ -161,7 +185,23 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 mark, slot, token = parse_confirmation_form(self._body())
                 outcome = confirm_mark(db, object_id, mark, slot, token)
                 status = 409 if outcome.conflict is not None else 200
-                self._page(status, '照片收件', render_receipt(outcome.receipt, outcome.current, outcome))
+                self._page(status, '照片收件', render_receipt(outcome.receipt, outcome.current, outcome, db=db))
+            case 'receipts', 'cuts':
+                if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
+                    raise ValueError('请使用原收件页的取片表单')
+                slot, policy = parse_cut_form(self._body())
+                cut = open_cut_order(db, object_id, slot, policy)
+                self._redirect(f'/cuts/{cut.cut_id}')
+            case 'cuts', 'events':
+                if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
+                    raise ValueError('请使用取片单的夹台事件表单')
+                payload = parse_event_form(self._body())
+                record_cut_event(db, object_id, payload)
+                self._page(200, '取片单', view_cut(db, object_id))
+            case 'cuts', 'books':
+                self._body()
+                book = sign_cut_book(db, object_id)
+                self._redirect(f'/cutbooks/{book.book_id}')
             case 'sheets', 'books':
                 self._body()
                 book = seal_book(db, object_id)

@@ -1,15 +1,25 @@
 import sqlite3
 from html import escape
 
+from cuts.orders import pending_pair
 from intake.receipts import PhotoReceipt, load_receipt
 from placement.confirmations import ConfirmationOutcome
 from placement.results import MarkPlacement, PlacementView, read_placement
 from workbench.confirmation_form import render_confirmation_form
+from workbench.cut_form import render_cut_section, render_ineligible_cut
 
 
 def view_receipt(db: sqlite3.Connection, receipt_id: int) -> str:
     receipt = load_receipt(db, receipt_id)
-    return render_receipt(receipt, read_placement(db, receipt_id, receipt.candidates))
+    return render_receipt(receipt, read_placement(db, receipt_id, receipt.candidates), db=db)
+
+
+def _cut_section(db: sqlite3.Connection, receipt_id: int) -> str:
+    pair = pending_pair(db, receipt_id)
+    if pair is None:
+        return render_ineligible_cut('当前归位结果不满足取片开单条件（须恰有两笔待辨且在同一对格间互换）。')
+    _, slots = pair
+    return render_cut_section(receipt_id, slots)
 
 
 def _mark_row(receipt_id: int, row: MarkPlacement) -> str:
@@ -51,17 +61,19 @@ def _feedback(outcome: ConfirmationOutcome) -> str:
 
 
 def render_receipt(
-    receipt: PhotoReceipt, view: PlacementView, outcome: ConfirmationOutcome | None = None
+    receipt: PhotoReceipt, view: PlacementView,
+    outcome: ConfirmationOutcome | None = None, db: sqlite3.Connection | None = None,
 ) -> str:
     receipt_id = receipt.receipt_id
     filename = escape(receipt.photo.filename)
     rows = ''.join(_mark_row(receipt_id, row) for row in view.marks)
     feedback = _feedback(outcome) if outcome is not None else ''
+    cut_section = _cut_section(db, receipt_id) if db is not None else ''
     return (
         f'<h1 id="receipt-summary" data-receipt="{receipt_id}">照片收件 {receipt_id}</h1>'
         f'<p><a id="photo-origin" href="/receipts/{receipt_id}/photo" download="{filename}">{filename}</a>'
         f' · <a id="receipt-link" href="/receipts/{receipt_id}">当前收件</a>'
         f' · <a href="/sheets/{receipt.sheet_id}">试色单 {receipt.sheet_id}</a></p>{feedback}'
         '<h2>当前逐笔结果</h2><table><thead><tr><th>原笔</th><th>状态</th><th>位标</th>'
-        f'<th>首执或操作</th></tr></thead><tbody>{rows}</tbody></table>'
+        f'<th>首执或操作</th></tr></thead><tbody>{rows}</tbody></table>{cut_section}'
     )
